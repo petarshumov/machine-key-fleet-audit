@@ -13,11 +13,13 @@ Nothing here writes a key. The probe and the inspection runbook read configurati
 | Line | Meaning |
 |---|---|
 | `W3SVC\|Running` | The IIS service state, or `ABSENT` when the query cannot run. |
-| `ROOTFramework64\|<state>` | The 64-bit root `web.config` state: `NOKEY`, `AUTOGEN`, `ABSENT`, `PARSEFAIL`, or `EXPLICIT\|validation/decryption\|vk=<hash>\|dk=<hash>`. |
+| `ROOTFramework64\|<state>` | The 64-bit root `web.config` state: `NOKEY`, `AUTOGEN`, `ABSENT`, `UNREADABLE`, `PARSEFAIL`, or `EXPLICIT\|validation/decryption\|vk=<hash>\|dk=<hash>`. |
 | `MCFGFramework64\|<state>` | The same for the 64-bit `machine.config`, which overrides the root `web.config`. |
 | `MARKER\|<value>` | The rotation marker in the registry, or `NONE`. |
 | `POOLS\|total\|lup=n\|customid=n` | Application pools total, with a loaded user profile, with a custom identity. |
-| `OVR\|site\|/app\|vk=<hash>\|dk=<hash>` | An application-level `machineKey` with a literal key, or `OVR\|NONE`. |
+| `OVR\|site\|/app\|vk=<hash>\|dk=<hash>` | An application-level `machineKey` with a literal key, or `OVR\|NONE`. At most 40 lines, then `OVR\|TRUNCATED\|total=n`. |
+| `OVRSKIP\|site\|/app\|<reason>` | An application root the probe did not read: `UNRESOLVED` (an environment variable the probe cannot expand), `UNC`, `NOTFOUND`, `UNREADABLE` or `PARSEFAIL`. |
+| `ROOTS\|total\|read=n\|skipped=n` | Application roots enumerated, read and skipped. |
 | `DONE` | The probe completed. |
 
 `AutoGenerate` and `AutoGenerate,IsolateApps` are declarations that the runtime should generate a key, so they are reported as `AUTOGEN` with no hash.
@@ -30,7 +32,7 @@ Nothing here writes a key. The probe and the inspection runbook read configurati
 | `MK-Inspect.ps1` | On-box inspection runbook for hybrid workers: reads the full key state, writes a baseline file, reports drift against the previous run, emits one JSON record. |
 | `MK-Report-Fleet.ps1` | Cloud dispatcher runbook: lists the worker groups, starts one inspection job per group in batches, polls to completion, collects each job's record and posts the records to a Log Analytics custom table through a data collection endpoint. |
 | `queries/machine-keys.kql` | Workbook queries: dispositions with one vote per host, drift after the latest-record step, roster-driven coverage gaps, ingestion health. |
-| `tests/` | A fixture suite with synthetic configuration files and 20 checks. `run-all.ps1` runs it. |
+| `tests/` | Two fixture suites, 33 checks: the probe against synthetic configuration files, and the dispatcher's REST helper against a local server that answers 429 and 403. `run-all.ps1` runs both. |
 
 ## Quick start
 
@@ -51,7 +53,9 @@ The inspection runbook is meant to run as a hybrid runbook worker job. It writes
   -GroupPrefix 'server-' -DceEndpoint 'https://<your-endpoint>' -DcrImmutableId 'dcr-<id>' -Stream 'Custom-MachineKeys'
 ```
 
-The dispatcher follows the group list's continuation link to the end, because the API paginates at around 100 results. It starts jobs in batches of 20 with a 30-second pause, retries a 429 once after the server's retry delay and records a second failure as not started. Output appears only at the summary, so a job that looks stuck is usually polling.
+The dispatcher follows the group list's continuation link to the end, because the API paginates at around 100 results. It exits if another dispatcher run is already in progress. It starts jobs in batches of 20 with a 30-second pause, retries a 429 once after the server's retry delay and records a second failure as not started. Output appears only at the summary, so a job that looks stuck is usually polling. The poll deadline defaults to 90 minutes, because a 119-group dispatch takes 30 to 50 or more minutes end to end.
+
+Every group that produced no inspection record gets one `FleetStatus` row in the table: `NOT_STARTED-<reason>`, `FAILED`, `TIMEOUT`, `POLL_ERROR` or `UNPARSED`, with the host derived from the group name by removing the group prefix. The coverage query treats `Inspect` and `FleetStatus` rows alike, so a missing server appears as a gap with its job state instead of vanishing.
 
 ## Tests
 
@@ -59,9 +63,13 @@ The dispatcher follows the group list's continuation link to the end, because th
 pwsh -NoProfile -File tests/run-all.ps1
 ```
 
-Last result: 20 of 20 checks pass (PowerShell 7.7 on Linux). The suite loads the probe's functions, checks the hash rule against a known vector, checks every state word against synthetic configuration files, then runs the whole probe against a fixture tree with a `applicationHost.config`, three application pools and one application-level override. The fixtures use synthetic keys; the expected digests ship with them. CI runs the suite on `windows-latest` and `ubuntu-latest`.
+Last result: 33 of 33 checks pass (PowerShell 7.7 on Linux). The probe suite loads the probe's functions, checks the hash rule against a known vector, checks every state word against synthetic configuration files including an unreadable and a malformed one, then runs the whole probe against fixture trees: one with three application pools, one application-level override, an unresolvable environment variable and a UNC path, and one with 45 overrides to prove the truncation marker. The dispatcher suite starts a local HTTP server and checks that a 429 carries its `Retry-After` value and body, and that a 403 carries its body, on both PowerShell editions. The fixtures use synthetic keys; the expected digests ship with them. CI runs both suites on `windows-latest` and `ubuntu-latest`.
 
 The dispatcher is parser-checked only. It needs an Azure Automation account to do anything.
+
+## Differences from the deployed build
+
+The deployed dispatcher lists groups without a record in its summary and posts one fleet summary row; this build also posts the per-group `FleetStatus` rows the coverage grid is designed around. The deployed probe reports an unreadable `web.config` as `NOKEY`; this build reports `UNREADABLE` and lists every application root it could not read. The deployed inspection derives its disposition from the two root `web.config` files; this build also weighs `machine.config`, which overrides them, and records the IIS state instead of writing a zeroed pool census into the baseline. The dispatcher's error handling here reads the response body and `Retry-After` on both Windows PowerShell 5.1 and PowerShell 7. The overlap guard here pages the running-jobs list and ignores the current job.
 
 ## Known limits
 

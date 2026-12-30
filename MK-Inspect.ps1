@@ -62,7 +62,12 @@ Log "V2 Root: Framework64=$($configStates['Framework64_v2.0.50727_wc']), Framewo
 
 $v4wc64 = $configStates['Framework64_v4.0.30319_wc']
 $v4wc32 = $configStates['Framework_v4.0.30319_wc']
-if($v4wc64 -eq $v4wc32 -and $v4wc64 -eq 'NONE'){ $disposition = 'INHERITED' }
+$v4mc64 = $configStates['Framework64_v4.0.30319_mc']
+$v4mc32 = $configStates['Framework_v4.0.30319_mc']
+$v4states = @($v4wc64, $v4wc32, $v4mc64, $v4mc32)
+if($v4states -contains 'UNREADABLE'){ $disposition = 'UNREADABLE' }
+elseif($v4mc64 -eq 'EXPLICIT' -or $v4mc32 -eq 'EXPLICIT'){ $disposition = 'EXPLICIT' }
+elseif($v4wc64 -eq $v4wc32 -and $v4wc64 -eq 'NONE'){ $disposition = 'INHERITED' }
 elseif($v4wc64 -eq $v4wc32 -and $v4wc64 -eq 'AUTOGEN'){ $disposition = 'ROTATED-AUTOGEN' }
 elseif($v4wc64 -ne $v4wc32){ $disposition = 'ARCH-MIXED' }
 elseif($v4wc64 -eq 'EXPLICIT' -or $v4wc32 -eq 'EXPLICIT'){ $disposition = 'EXPLICIT' }
@@ -115,9 +120,12 @@ $customPools = 0
 $lupPools = 0
 $overrideCount = 0
 $overrideSites = @()
-if((Test-Path -LiteralPath $appHostPath) -and $w3 -and $w3State -eq 'Running'){
+$appHostState = 'Absent'
+if(Test-Path -LiteralPath $appHostPath){ $appHostState = $(if($w3State -eq 'Running'){ 'Running' } else { 'Stopped' }) }
+if($appHostState -eq 'Running'){
     try{
-        [xml]$ah = Get-Content -LiteralPath $appHostPath -Raw
+        $rawAh = Get-Content -LiteralPath $appHostPath -Raw -ErrorAction Stop
+        [xml]$ah = $rawAh
         $pd = $ah.SelectSingleNode('/configuration/system.applicationHost/applicationPools/applicationPoolDefaults/processModel')
         $defId = ''; $defLup = 'false'
         if($pd){ $defId = $pd.GetAttribute('identityType'); $defLup = $pd.GetAttribute('loadUserProfile') }
@@ -155,8 +163,10 @@ if((Test-Path -LiteralPath $appHostPath) -and $w3 -and $w3State -eq 'Running'){
                 }
             }
         }
-    }catch{}
+    }catch{ $appHostState = 'Unreadable' }
 }
+if($appHostState -ne 'Running'){ $poolCount = $null; $v2Pools = $null; $customPools = $null; $lupPools = $null; $overrideCount = $null }
+$report.AppHost = $appHostState
 $report.PoolCount = $poolCount
 $report.V2Pools = $v2Pools
 $report.CustomPools = $customPools
@@ -189,9 +199,9 @@ if($previous){
         if($prev -ne $curr){ $driftDetected += "Config $key : $prev -> $curr"; $driftDetail += "Config $key : $prev -> $curr" }
     }
     if($previous.AutoGenV4Count -ne $ag4.Count){ $driftDetected += "AutoGenV4Count: $($previous.AutoGenV4Count) -> $($ag4.Count)"; $driftDetail += "AutoGenV4Count: $($previous.AutoGenV4Count) -> $($ag4.Count)" }
-    if($previous.AppOverrides -ne $overrideCount){ $driftDetected += "AppOverrides: $($previous.AppOverrides) -> $overrideCount"; $driftDetail += "AppOverrides: $($previous.AppOverrides) -> $overrideCount" }
+    if($appHostState -eq 'Running' -and $previous.AppOverrides -ne $overrideCount){ $driftDetected += "AppOverrides: $($previous.AppOverrides) -> $overrideCount"; $driftDetail += "AppOverrides: $($previous.AppOverrides) -> $overrideCount" }
     if($previous.Disposition -ne $disposition){ $driftDetected += "Disposition: $($previous.Disposition) -> $disposition"; $driftDetail += "Disposition: $($previous.Disposition) -> $disposition" }
-    if($previous.PoolCount -ne $poolCount){ $driftDetected += "PoolCount: $($previous.PoolCount) -> $poolCount"; $driftDetail += "PoolCount: $($previous.PoolCount) -> $poolCount" }
+    if($appHostState -eq 'Running' -and $previous.PoolCount -ne $poolCount){ $driftDetected += "PoolCount: $($previous.PoolCount) -> $poolCount"; $driftDetail += "PoolCount: $($previous.PoolCount) -> $poolCount" }
     if($driftDetected.Count -eq 0){
         Log "No changes detected"
     }

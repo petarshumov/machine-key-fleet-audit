@@ -11,7 +11,8 @@ MachineKeys_CL
 | summarize Hosts = count() by Disposition
 | order by Hosts desc
 
-// 2. Drift: filter after the latest-record step, per host and run, not before it.
+// 2. Drift: the latest record per host and run, then filter. Grouping by run keeps a
+//    drift row from vanishing the moment the next run rewrites the baseline.
 MachineKeys_CL
 | where TimeGenerated > ago(7d)
 | where Mode == 'Inspect' and Host !startswith 'CANARY'
@@ -25,7 +26,7 @@ MachineKeys_CL
 //    record so a host that never posted still appears.
 let latest = MachineKeys_CL
 | where TimeGenerated > ago(7d)
-| where Mode == 'Inspect'
+| where Mode in ('Inspect', 'FleetStatus')
 | summarize arg_max(TimeGenerated, Disposition, DriftCount) by Host;
 Servers
 | join kind=leftouter latest on $left.Name_s == $right.Host

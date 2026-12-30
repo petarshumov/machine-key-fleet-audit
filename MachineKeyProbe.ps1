@@ -11,7 +11,9 @@ function Get-KeyHash([string]$val){
 }
 function Read-Mk([string]$path){
     if(-not (Test-Path -LiteralPath $path)){ return 'ABSENT' }
-    try{ [xml]$x = Get-Content -LiteralPath $path -Raw }catch{ return 'PARSEFAIL' }
+    $raw = $null
+    try{ $raw = Get-Content -LiteralPath $path -Raw -ErrorAction Stop }catch{ return 'UNREADABLE' }
+    try{ [xml]$x = $raw }catch{ return 'PARSEFAIL' }
     $mk = $x.configuration.'system.web'.machineKey
     if($null -eq $mk){ return 'NOKEY' }
     $vk = [string]$mk.validationKey
@@ -62,6 +64,8 @@ if(Test-Path -LiteralPath $appHostPath){
             if($id -and $id -ne 'ApplicationPoolIdentity'){ $poolsCustom++ }
         }
         $paths = @{}
+        $rootsTotal = 0
+        $rootsRead = 0
         foreach($site in $ah.SelectNodes('/configuration/system.applicationHost/sites/site')){
             $sname = $site.GetAttribute('name')
             foreach($app in $site.SelectNodes('application')){
@@ -72,10 +76,17 @@ if(Test-Path -LiteralPath $appHostPath){
                 }
             }
         }
-        foreach($k in @($paths.Keys)){
-            $wc = Join-Path $paths[$k] 'web.config'
-            if(Test-Path -LiteralPath $wc){
-                try{ [xml]$cx = Get-Content -LiteralPath $wc -Raw }catch{ continue }
+        foreach($k in @($paths.Keys | Sort-Object)){
+            $rootsTotal++
+            $pp2 = $paths[$k]
+            if($pp2 -match '%[^%]+%'){ $ovr.Add('OVRSKIP|' + $k + '|UNRESOLVED'); continue }
+            if($pp2.Length -ge 2 -and $pp2[0] -eq [char]92 -and $pp2[1] -eq [char]92){ $ovr.Add('OVRSKIP|' + $k + '|UNC'); continue }
+            $wc = Join-Path $pp2 'web.config'
+            if(-not (Test-Path -LiteralPath $wc)){ $ovr.Add('OVRSKIP|' + $k + '|NOTFOUND'); continue }
+            $rawWc = $null
+            try{ $rawWc = Get-Content -LiteralPath $wc -Raw -ErrorAction Stop }catch{ $ovr.Add('OVRSKIP|' + $k + '|UNREADABLE'); continue }
+            try{ [xml]$cx = $rawWc }catch{ $ovr.Add('OVRSKIP|' + $k + '|PARSEFAIL'); continue }
+            $rootsRead++
                 $m2 = $cx.configuration.'system.web'.machineKey
                 if($m2){
                     $vk2 = [string]$m2.validationKey
@@ -88,10 +99,14 @@ if(Test-Path -LiteralPath $appHostPath){
                         $ovr.Add('OVR|' + $k + '|vk=' + $vh2 + '|dk=' + $dh2)
                     }
                 }
-            }
         }
     }catch{}
 }
 'POOLS|' + $poolsTotal + '|lup=' + $poolsLup + '|customid=' + $poolsCustom
-if($ovr.Count -eq 0){ 'OVR|NONE' } else { $ovr | Select-Object -First 40 }
+'ROOTS|' + $rootsTotal + '|read=' + $rootsRead + '|skipped=' + ($rootsTotal - $rootsRead)
+$ovrLines = @($ovr | Where-Object { $_ -like 'OVR|*' })
+$skipLines = @($ovr | Where-Object { $_ -like 'OVRSKIP|*' })
+if($ovrLines.Count -eq 0){ 'OVR|NONE' } else { $ovrLines | Select-Object -First 40; if($ovrLines.Count -gt 40){ 'OVR|TRUNCATED|total=' + $ovrLines.Count } }
+$skipLines | Select-Object -First 40
+if($skipLines.Count -gt 40){ 'OVRSKIP|TRUNCATED|total=' + $skipLines.Count }
 'DONE'

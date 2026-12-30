@@ -1,6 +1,6 @@
 param([string[]]$Only)
 $ErrorActionPreference = 'Stop'
-$tests = @('test-probe')
+$tests = @('test-probe', 'test-dispatcher')
 if ($Only) { $tests = $Only }
 $psExe = if (Get-Command powershell.exe -ErrorAction SilentlyContinue) { 'powershell.exe' } else { 'pwsh' }
 $totalPass = 0

@@ -50,5 +50,51 @@ Check 'probe-ovr-root-none' ($out -notmatch 'OVR\|FixtureSite\|/\|')
 Check 'probe-marker-none' ($out -match 'MARKER\|NONE')
 Check 'probe-w3svc-word' ($out -match 'W3SVC\|(Running|Stopped|ABSENT)')
 Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+
+$tmp2 = Join-Path ([IO.Path]::GetTempPath()) ('mkprobe2-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+$NOKEYTEXT = [IO.File]::ReadAllText((Join-Path $cfgRoot 'Framework64\v4.0.30319\Config\web.config'))
+# --- fixes locked by tests ---
+$isWin = ($PSVersionTable.PSEdition -eq 'Desktop') -or ($IsWindows -eq $true)
+if(-not $isWin){
+  $locked = Join-Path $tmp2 'locked.config'
+  New-Item -ItemType Directory -Path $tmp2 -Force | Out-Null
+  [IO.File]::WriteAllText($locked, $NOKEYTEXT)
+  chmod 000 $locked 2>$null
+  Check 'readmk-unreadable' ((Read-Mk $locked) -eq 'UNREADABLE')
+  chmod 644 $locked 2>$null
+} else { Write-Output 'SKIP|readmk-unreadable (permission model differs on Windows)' }
+
+# Unresolved and UNC application roots are reported, never skipped silently.
+$tmp3 = Join-Path ([IO.Path]::GetTempPath()) ('mkprobe3-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+New-Item -ItemType Directory -Path (Join-Path $tmp3 'System32\inetsrv\config') -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $tmp3 'Microsoft.NET') -Force | Out-Null
+Copy-Item -Path (Join-Path $cfgRoot '*') -Destination (Join-Path $tmp3 'Microsoft.NET') -Recurse -Force
+$ahUnresolved = [IO.File]::ReadAllText($ah).Replace('%PROBE_TEST_ROOT%/site-root', '%PROBE_UNSET_VARIABLE%/site-root').Replace('%PROBE_TEST_ROOT%/site-sub', '\\server\share\site-sub').Replace('%PROBE_TEST_ROOT%', $fx)
+[IO.File]::WriteAllText((Join-Path $tmp3 'System32\inetsrv\config\applicationHost.config'), $ahUnresolved)
+$out3 = & (Join-Path (Join-Path $PSScriptRoot '..') 'MachineKeyProbe.ps1') -WinDir $tmp3 -MarkerPath 'HKLM:\SOFTWARE\MachineKeyRotation' 2>&1 | Out-String
+Check 'probe-unresolved-root-reported' ($out3 -match 'OVRSKIP\|FixtureSite\|/\|UNRESOLVED')
+Check 'probe-unc-root-reported' ($out3 -match 'OVRSKIP\|FixtureSite\|/sub\|UNC')
+Check 'probe-roots-count' ($out3 -match 'ROOTS\|3\|read=1\|skipped=2')
+Check 'probe-roots-still-done' ($out3 -match 'DONE')
+Remove-Item -LiteralPath $tmp3 -Recurse -Force -ErrorAction SilentlyContinue
+
+# More than 40 overrides produce a truncation marker.
+$tmp4 = Join-Path ([IO.Path]::GetTempPath()) ('mkprobe4-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+New-Item -ItemType Directory -Path (Join-Path $tmp4 'System32\inetsrv\config') -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $tmp4 'Microsoft.NET') -Force | Out-Null
+$apps = ''
+for($n = 1; $n -le 45; $n++){
+  $d = Join-Path $tmp4 ('app' + $n)
+  New-Item -ItemType Directory -Path $d -Force | Out-Null
+  [IO.File]::WriteAllText((Join-Path $d 'web.config'), [IO.File]::ReadAllText((Join-Path $fx 'site-sub\web.config')))
+  $apps += "<application path=`"/a$n`" applicationPool=`"DefaultAppPool`"><virtualDirectory path=`"/`" physicalPath=`"$d`" /></application>"
+}
+$ahMany = '<?xml version="1.0"?><configuration><system.applicationHost><applicationPools><add name="DefaultAppPool" /></applicationPools><sites><site name="Many" id="1"><application path="/"><virtualDirectory path="/" physicalPath="' + (Join-Path $fx 'site-root') + '" /></application>' + $apps + '</site></sites></system.applicationHost></configuration>'
+[IO.File]::WriteAllText((Join-Path $tmp4 'System32\inetsrv\config\applicationHost.config'), $ahMany)
+$out4 = & (Join-Path (Join-Path $PSScriptRoot '..') 'MachineKeyProbe.ps1') -WinDir $tmp4 -MarkerPath 'HKLM:\SOFTWARE\MachineKeyRotation' 2>&1 | Out-String
+Check 'probe-ovr-truncated-marker' ($out4 -match 'OVR\|TRUNCATED\|total=45')
+Check 'probe-ovr-capped-at-40' (([regex]::Matches($out4, 'OVR\|Many\|')).Count -eq 40)
+Remove-Item -LiteralPath $tmp4 -Recurse -Force -ErrorAction SilentlyContinue
+
 Write-Output ('RESULT|pass=' + $script:pass + '|fail=' + $script:fail)
 if ($script:fail -gt 0) { exit 1 }

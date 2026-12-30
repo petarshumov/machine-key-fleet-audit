@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory)][string]$ResourceGroup,
     [Parameter(Mandatory)][string]$AccountName,
     [int]$ExpectedServers = 0,
-    [int]$TimeoutMinutes = 30,
+    [int]$TimeoutMinutes = 90,
     [int]$BatchSize = 20,
     [int]$BatchPauseSeconds = 30,
     [string]$GroupPrefix = 'group-',
@@ -36,19 +36,31 @@ function Invoke-ArmRest([string]$Method, [string]$Uri, $Body = $null, $Token = $
     } catch {
         $statusCode = 0
         $errorBody = ''
+        $retryAfter = ''
         try {
-            $statusCode = [int]$_.Exception.Response.StatusCode
-            $stream = $_.Exception.Response.GetResponseStream()
-            if($stream){
-                $reader = New-Object System.IO.StreamReader($stream)
-                $errorBody = $reader.ReadToEnd()
-                $reader.Close()
+            $resp = $_.Exception.Response
+            if($resp -is [System.Net.HttpWebResponse]){
+                $statusCode = [int]$resp.StatusCode
+                $stream = $resp.GetResponseStream()
+                if($stream){
+                    $reader = New-Object System.IO.StreamReader($stream)
+                    $errorBody = $reader.ReadToEnd()
+                    $reader.Close()
+                }
+                $retryAfter = [string]$resp.Headers['Retry-After']
+            } elseif($resp -is [System.Net.Http.HttpResponseMessage]){
+                $statusCode = [int]$resp.StatusCode
+                if($resp.Headers.RetryAfter){ if($resp.Headers.RetryAfter.Delta){ $retryAfter = [string][int]$resp.Headers.RetryAfter.Delta.TotalSeconds } else { $retryAfter = $resp.Headers.RetryAfter.Date.ToString('r') } }
+                if($_.ErrorDetails -and $_.ErrorDetails.Message){ $errorBody = [string]$_.ErrorDetails.Message }
+            } else {
+                $statusCode = -1
+                $errorBody = $_.Exception.Message
             }
         } catch {
             $statusCode = -1
             $errorBody = $_.Exception.Message
         }
-        return @{ __error = $true; __status = $statusCode; __body = $errorBody; __retryAfter = $_.Exception.Response.Headers['Retry-After'] }
+        return @{ __error = $true; __status = $statusCode; __body = $errorBody; __retryAfter = $retryAfter }
     }
 }
 
@@ -58,11 +70,16 @@ if(-not $script:armToken){ Write-Output 'FATAL: cannot acquire ARM token'; exit 
 Write-Output "=== MK-Report Fleet Dispatcher v2 ==="
 Write-Output "Timestamp: $((Get-Date).ToUniversalTime().ToString('o'))"
 
-$runningJobs = Invoke-ArmRest 'GET' "$baseUri/jobs?api-version=2023-11-01&status=Running" 2>$null
-if($runningJobs -is [array] -and $runningJobs.Count -gt 0){
-    $conflict = $runningJobs | Where-Object { $_.properties.runbook.name -eq 'MK-Report-Fleet' }
-    if($conflict){ Write-Output "OVERLAP: another MK-Report-Fleet is running. Exiting."; return }
+$runningJobs = @()
+$jobsUri = "$baseUri/jobs?api-version=2023-11-01&status=Running"
+while($jobsUri){
+    $jobsPage = Invoke-ArmRest 'GET' $jobsUri
+    if($jobsPage.__error){ break }
+    $runningJobs += @($jobsPage.value)
+    $jobsUri = $jobsPage.nextLink
 }
+$conflict = @($runningJobs | Where-Object { $_.properties.runbook.name -eq $myInvocation.MyCommand.Name -and (-not $env:AUTOMATION_JOB_ID -or $_.id -notlike "*$env:AUTOMATION_JOB_ID*") })
+if($conflict.Count -gt 0){ Write-Output "OVERLAP: another dispatcher run is running. Exiting."; return }
 
 $allGroups = @()
 $listUri = "$baseUri/hybridRunbookWorkerGroups?api-version=2022-08-08"
@@ -163,7 +180,7 @@ foreach($j in $jobs){
 
 Write-Output ""
 Write-Output "=== Fleet Summary ==="
-Write-Output "Expected: $expectedServers"
+Write-Output "Expected: $ExpectedServers"
 Write-Output "Groups found: $($allGroups.Count)"
 Write-Output "Jobs started: $($jobs.Count) ($($notStarted.Count) not started)"
 Write-Output "Healthy: $healthy"
@@ -213,6 +230,22 @@ $fleetSummary = @{
     ConfigStates = '{}'
 }
 $allRecords += $fleetSummary
+
+# One FleetStatus row per group that produced no inspection record, so a missing
+# server carries its job state into the table instead of vanishing.
+$postedGroups = @{}
+foreach($j in $jobs){ if($allRecords | Where-Object { $_.RunId -eq $runId -and $_.Host -eq ($j.Group -replace ('^' + [regex]::Escape($GroupPrefix)), '') }){ $postedGroups[$j.Group] = $true } }
+$statusStamp = (Get-Date).ToUniversalTime().ToString('o')
+function New-FleetStatus([string]$group, [string]$disposition){
+    return @{ RunId = $runId; Host = ($group -replace ('^' + [regex]::Escape($GroupPrefix)), ''); Timestamp = $statusStamp; Mode = 'FleetStatus'; Disposition = $disposition; DriftCount = -1; ModuleVersion = 'unknown'; W3SVC = 'unknown'; AutoGenV4Count = 0; AutoGenV2Count = 0; PoolCount = $null; V2Pools = $null; CustomPools = $null; LoadedProfilePools = $null; AppOverrides = $null; LastRotation = ''; ConfigStates = '{}'; DriftDetail = @(); AutoGenV4Accounts = ''; OverrideSites = '' }
+}
+foreach($ns in $notStarted){ $allRecords += New-FleetStatus $ns.Group ('NOT_STARTED-' + $ns.Reason) }
+foreach($j in $jobs){
+    if($postedGroups.ContainsKey($j.Group)){ continue }
+    $st = $completed[$j.JobId]
+    $disp = switch($st){ 'Completed' { 'UNPARSED' } 'TIMEOUT' { 'TIMEOUT' } 'POLL_ERROR' { 'POLL_ERROR' } default { 'FAILED' } }
+    $allRecords += New-FleetStatus $j.Group $disp
+}
 
 if(-not $SkipLogIngestion -and $allRecords.Count -gt 0){
     Write-Output ""
