@@ -8,7 +8,7 @@ if(-not $py){ $py = Get-Command python -ErrorAction SilentlyContinue }
 if(-not $py){ Write-Output 'SKIP|no python for the local HTTP fixture'; Write-Output ('RESULT|pass=' + $script:pass + '|fail=' + $script:fail); exit 0 }
 
 # Load only the REST helper from the dispatcher.
-$src = Get-Content -Raw -LiteralPath $Dispatcher
+$src = (Get-Content -Raw -LiteralPath $Dispatcher) -replace "`r`n", "`n"
 $start = $src.IndexOf('function Invoke-ArmRest')
 $end = $src.IndexOf("`n}`n", $start) + 3
 Invoke-Expression $src.Substring($start, $end - $start)
