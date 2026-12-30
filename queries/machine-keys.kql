@@ -1,0 +1,41 @@
+// Workbook queries for the machine-key inspection table.
+// Replace MachineKeys_CL with your custom table name. Hosts whose name starts with
+// CANARY are test posts and are excluded everywhere.
+
+// 1. Dispositions, one vote per host: collapse to the latest record per host first,
+//    then count. Counting raw rows would give a host one vote per run.
+MachineKeys_CL
+| where TimeGenerated > ago(7d)
+| where Mode == 'Inspect' and Host !startswith 'CANARY'
+| summarize arg_max(TimeGenerated, Disposition) by Host
+| summarize Hosts = count() by Disposition
+| order by Hosts desc
+
+// 2. Drift: filter after the latest-record step, per host and run, not before it.
+MachineKeys_CL
+| where TimeGenerated > ago(7d)
+| where Mode == 'Inspect' and Host !startswith 'CANARY'
+| summarize arg_max(TimeGenerated, DriftCount, DriftDetail) by Host, RunId
+| where DriftCount > 0
+| project TimeGenerated, Host, DriftCount, DriftDetail
+
+// 3. Coverage gaps: the roster is the denominator. The roster query (an Azure
+//    Resource Graph query over the servers tagged for the audit) feeds a workbook
+//    parameter named Servers; this query left-joins it against each host's latest
+//    record so a host that never posted still appears.
+let latest = MachineKeys_CL
+| where TimeGenerated > ago(7d)
+| where Mode == 'Inspect'
+| summarize arg_max(TimeGenerated, Disposition, DriftCount) by Host;
+Servers
+| join kind=leftouter latest on $left.Name_s == $right.Host
+| extend Age = iff(isnull(TimeGenerated), real(null), datetime_diff('minute', now(), TimeGenerated))
+| where isnull(TimeGenerated) or Age > 420
+| project Name_s, Disposition, DriftCount, Age
+
+// 4. Ingestion health: minutes since the last record of any mode. The severity 1
+//    alert fires on "no rows for 7 hours", so the number it watches is this one.
+MachineKeys_CL
+| where TimeGenerated > ago(2d)
+| summarize LastRecord = max(TimeGenerated), Rows = count()
+| extend MinutesSinceLast = datetime_diff('minute', now(), LastRecord)
